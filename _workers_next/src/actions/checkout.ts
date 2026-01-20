@@ -1,0 +1,528 @@
+'use server'
+
+import { auth } from "@/lib/auth"
+import { db } from "@/lib/db"
+import { products, cards, orders, loginUsers } from "@/lib/db/schema"
+import { cancelExpiredOrders, recalcProductAggregates, getLoginUserEmail, createUserNotification } from "@/lib/db/queries"
+import { generateOrderId, generateSign } from "@/lib/crypto"
+import { eq, sql, and, or, isNull, lt } from "drizzle-orm"
+import { cookies } from "next/headers"
+import { revalidateTag } from "next/cache"
+import { notifyAdminPaymentSuccess } from "@/lib/notifications"
+import { sendOrderEmail } from "@/lib/email"
+
+const MAX_ORDER_QUANTITY = 10000
+
+export async function createOrder(productId: string, quantity: number = 1, email?: string, usePoints: boolean = false) {
+    const session = await auth()
+    const user = session?.user
+    const normalizedQuantity = Number(quantity)
+
+    if (!Number.isFinite(normalizedQuantity) || !Number.isInteger(normalizedQuantity) || normalizedQuantity <= 0) {
+        return { success: false, error: 'buy.invalidQuantity' }
+    }
+
+    quantity = normalizedQuantity
+
+    // 1. Get Product
+    const product = await db.query.products.findFirst({
+        where: eq(products.id, productId),
+        columns: {
+            id: true,
+            name: true,
+            price: true,
+            purchaseLimit: true,
+            isShared: true
+        }
+    })
+    if (!product) return { success: false, error: 'buy.productNotFound' }
+
+    const purchaseLimit = product.purchaseLimit && product.purchaseLimit > 0 ? product.purchaseLimit : null
+    const maxQuantity = purchaseLimit ?? MAX_ORDER_QUANTITY
+
+    if (quantity > maxQuantity) {
+        return { success: false, error: purchaseLimit ? 'buy.limitExceeded' : 'buy.quantityTooLarge' }
+    }
+
+    // 2. Check Blocked Status
+    if (user?.id) {
+        const userRec = await db.query.loginUsers.findFirst({
+            where: eq(loginUsers.userId, user.id),
+            columns: { isBlocked: true }
+        });
+        if (userRec?.isBlocked) {
+            return { success: false, error: 'buy.userBlocked' };
+        }
+    }
+
+    try {
+        await cancelExpiredOrders({ productId })
+    } catch {
+        // Best effort cleanup
+    }
+
+    // Points Calculation
+    let pointsToUse = 0
+    let finalAmount = Number(product.price) * quantity
+
+    if (usePoints && user?.id) {
+        const userRec = await db.query.loginUsers.findFirst({
+            where: eq(loginUsers.userId, user.id),
+            columns: { points: true }
+        })
+        const currentPoints = userRec?.points || 0
+
+        if (currentPoints > 0) {
+            // Logic: 1 Point = 1 Unit of currency
+            pointsToUse = Math.min(currentPoints, Math.ceil(finalAmount))
+            finalAmount = Math.max(0, finalAmount - pointsToUse)
+        }
+    }
+
+    const isZeroPrice = finalAmount <= 0
+    const profileEmail = (!email && user?.id) ? await getLoginUserEmail(user.id) : null
+    const resolvedEmail = email || profileEmail || user?.email || null
+
+    // 2. Check Stock
+    const getAvailableStock = async () => {
+        // For shared products, we just need ANY unused card to exist. Reservation status doesn't matter since we don't reserve.
+        if (product.isShared) {
+            const result = await db.select({ count: sql<number>`count(*)` })
+                .from(cards)
+                .where(and(
+                    eq(cards.productId, productId),
+                    or(isNull(cards.isUsed), eq(cards.isUsed, false))
+                ));
+            // If we have at least 1 card, treat as infinite stock (999999)
+            return (result[0]?.count || 0) > 0 ? 999999 : 0;
+        }
+
+        // SQLite count returns number directly usually
+        const result = await db.select({ count: sql<number>`count(*)` })
+            .from(cards)
+            .where(and(
+                eq(cards.productId, productId),
+                or(isNull(cards.isUsed), eq(cards.isUsed, false)),
+                or(isNull(cards.reservedAt), lt(cards.reservedAt, new Date(Date.now() - 5 * 60 * 1000)))
+            ))
+        return result[0]?.count || 0
+    }
+
+    let stock = await getAvailableStock()
+
+    if (stock < quantity) {
+        // Try cleaning up nulls if any (legacy check, simplified for SQLite)
+        // In SQLite we use 0/1 for booleans, so null check is good practice
+    }
+
+    if (stock < quantity) return { success: false, error: 'buy.outOfStock' }
+
+    // 3. Check Purchase Limit
+    if (product.purchaseLimit && product.purchaseLimit > 0) {
+        const currentUserId = user?.id
+        const currentUserEmail = email || user?.email
+
+        if (currentUserId || currentUserEmail) {
+            const conditions = [eq(orders.productId, productId)]
+            const userConditions = []
+
+            if (currentUserId) userConditions.push(eq(orders.userId, currentUserId))
+            if (currentUserEmail) userConditions.push(eq(orders.email, currentUserEmail))
+
+            if (userConditions.length > 0) {
+                const countResult = await db.select({
+                    totalQuantity: sql<number>`coalesce(sum(${orders.quantity}), count(*))`
+                })
+                    .from(orders)
+                    .where(and(
+                        eq(orders.productId, productId),
+                        or(...userConditions),
+                        or(eq(orders.status, 'paid'), eq(orders.status, 'delivered'))
+                    ))
+
+                const existingCount = countResult[0]?.totalQuantity || 0
+                if (existingCount + quantity > product.purchaseLimit) {
+                    return { success: false, error: 'buy.limitExceeded' }
+                }
+            }
+        }
+    }
+
+    // 4. Create Order + Reserve Stock (1 minute) OR Deliver Immediately
+    const orderId = generateOrderId()
+
+    const reserveAndCreate = async () => {
+        const { queryOrderStatus } = await import("@/lib/epay")
+
+        const reservedCards: { id: number, key: string }[] = []
+
+        // If shared product, SKIP reservation logic. We just confirm we have stock (already checked above)
+        if (product.isShared) {
+            // For shared products, we don't lock cards. We just proceed.
+            // But we need to pass a valid key to 'createOrderRecord' if it's a zero-price order for immediate fulfillment?
+            // Actually createOrderRecord handles fulfillment logic slightly differently for zero price.
+            // If zero price + shared => we need to grab a key NOW to deliver it?
+
+            // However, createOrderRecord logic (lines 246-256) marks cards as USED if zero price. 
+            // We MUST careful with shared products + zero price.
+
+            // Let's grab ONE key for reference (randomly) just in case
+            const availableCard = await db.select({ id: cards.id, cardKey: cards.cardKey })
+                .from(cards)
+                .where(and(
+                    eq(cards.productId, productId),
+                    or(isNull(cards.isUsed), eq(cards.isUsed, false))
+                ))
+                .orderBy(sql`RANDOM()`)
+                .limit(1);
+
+            if (availableCard.length > 0) {
+                // We push the SAME key 'quantity' times
+                for (let i = 0; i < quantity; i++) {
+                    reservedCards.push({ id: availableCard[0].id, key: availableCard[0].cardKey });
+                }
+            } else {
+                throw new Error('stock_locked') // Should be caught by stock check, but race condition possible
+            }
+
+            // We do NOT update DB to reserve.
+        } else {
+            // Normal Product Reservation Logic
+            for (let i = 0; i < quantity; i++) {
+                let attempts = 0
+                const maxAttempts = 3
+                let success = false
+
+                while (attempts < maxAttempts && !success) {
+                    attempts++
+
+                    // A. Try strictly free card
+                    // D1: Use separate SELECT then UPDATE (no subquery UPDATE)
+                    const freeCards = await db.select({ id: cards.id, cardKey: cards.cardKey })
+                        .from(cards)
+                        .where(and(
+                            eq(cards.productId, productId),
+                            or(eq(cards.isUsed, false), isNull(cards.isUsed)),
+                            isNull(cards.reservedAt)
+                        ))
+                        .limit(1);
+
+                    if (freeCards.length > 0) {
+                        const freeCard = freeCards[0];
+                        // Try to claim it atomically
+                        await db.update(cards)
+                            .set({ reservedOrderId: orderId, reservedAt: new Date() })
+                            .where(and(
+                                eq(cards.id, freeCard.id),
+                                isNull(cards.reservedAt) // Double-check still free
+                            ));
+
+                        // Verify we got it
+                        const claimed = await db.select({ id: cards.id, cardKey: cards.cardKey })
+                            .from(cards)
+                            .where(and(eq(cards.id, freeCard.id), eq(cards.reservedOrderId, orderId)))
+                            .limit(1);
+
+                        if (claimed.length > 0) {
+                            reservedCards.push({ id: claimed[0].id, key: claimed[0].cardKey });
+                            success = true;
+                            continue;
+                        }
+                    }
+
+                    // B. Fallback: Expired reservation
+                    const fiveMinutesAgo = new Date(Date.now() - 5 * 60 * 1000);
+                    const expiredCandidates = await db.select({
+                        id: cards.id,
+                        cardKey: cards.cardKey,
+                        reservedOrderId: cards.reservedOrderId
+                    })
+                        .from(cards)
+                        .where(and(
+                            eq(cards.productId, productId),
+                            or(eq(cards.isUsed, false), isNull(cards.isUsed)),
+                            lt(cards.reservedAt, fiveMinutesAgo)
+                        ))
+                        .limit(1);
+
+                    if (expiredCandidates.length === 0) {
+                        break
+                    }
+
+                    const candidate = expiredCandidates[0]
+                    const candidateCardId = candidate.id
+                    const candidateOrderId = candidate.reservedOrderId
+
+                    let isPaid = false
+                    try {
+                        if (candidateOrderId) {
+                            const statusRes = await queryOrderStatus(candidateOrderId)
+                            if (statusRes.success && statusRes.status === 1) {
+                                isPaid = true
+                            }
+                        }
+                    } catch {
+                        // ignore
+                    }
+
+                    if (isPaid) {
+                        await db.update(cards)
+                            .set({ isUsed: true, usedAt: new Date() })
+                            .where(eq(cards.id, candidateCardId));
+                        await db.update(orders)
+                            .set({ status: 'paid', paidAt: new Date() })
+                            .where(and(eq(orders.orderId, candidateOrderId!), eq(orders.status, 'pending')));
+                        continue
+                    } else {
+                        // Steal the expired card
+                        await db.update(cards)
+                            .set({ reservedOrderId: orderId, reservedAt: new Date() })
+                            .where(eq(cards.id, candidateCardId));
+
+                        // Verify we got it
+                        const stolen = await db.select({ id: cards.id, cardKey: cards.cardKey })
+                            .from(cards)
+                            .where(and(eq(cards.id, candidateCardId), eq(cards.reservedOrderId, orderId)))
+                            .limit(1);
+
+                        if (stolen.length > 0) {
+                            reservedCards.push({ id: stolen[0].id, key: stolen[0].cardKey });
+                            success = true;
+                        }
+                    }
+                } // end while
+
+                if (!success) {
+                    throw new Error('stock_locked')
+                }
+            } // end for
+        }
+
+        const joinedKeys = reservedCards.map(c => c.key).join('\n')
+
+        await createOrderRecord(reservedCards, joinedKeys, isZeroPrice, pointsToUse, finalAmount, user, session?.user?.name, email, product, orderId, quantity)
+    };
+
+    const createOrderRecord = async (reservedCards: any[], joinedKeys: string, isZeroPrice: boolean, pointsToUse: number, finalAmount: number, user: any, username: any, email: any, product: any, orderId: string, qty: number) => {
+        let pointsDeducted = false
+        let orderInserted = false
+
+        try {
+            if (pointsToUse > 0) {
+                const updatedUser = await db.update(loginUsers)
+                    .set({ points: sql`${loginUsers.points} - ${pointsToUse}` })
+                    .where(and(eq(loginUsers.userId, user!.id!), sql`${loginUsers.points} >= ${pointsToUse}`))
+                    .returning({ points: loginUsers.points });
+
+                if (!updatedUser.length) {
+                    throw new Error('insufficient_points');
+                }
+
+                pointsDeducted = true
+            }
+
+            if (isZeroPrice) {
+                const cardIds = reservedCards.map(c => c.id)
+                if (cardIds.length > 0) {
+                    if (product.isShared) {
+                        // For shared products, DO NOT mark as used.
+                        // Just update order status (below)
+                    } else {
+                        for (const cid of cardIds) {
+                            await db.update(cards).set({
+                                isUsed: true,
+                                usedAt: new Date(),
+                                reservedOrderId: null,
+                                reservedAt: null
+                            }).where(eq(cards.id, cid));
+                        }
+                    }
+                }
+
+                await db.insert(orders).values({
+                    orderId,
+                    productId: product.id,
+                    productName: product.name,
+                    amount: finalAmount.toString(),
+                    email: resolvedEmail,
+                    userId: user?.id || null,
+                    username: username || user?.username || null,
+                    status: 'delivered',
+                    cardKey: joinedKeys,
+                    paidAt: new Date(),
+                    deliveredAt: new Date(),
+                    tradeNo: 'POINTS_REDEMPTION',
+                    pointsUsed: pointsToUse,
+                    quantity: qty,
+                    createdAt: new Date()
+                });
+                orderInserted = true
+
+                // Notify admin for points-only payment
+                console.log('[Checkout] Points payment completed, sending notification for order:', orderId);
+                try {
+                    await notifyAdminPaymentSuccess({
+                        orderId,
+                        productName: product.name,
+                        amount: pointsToUse.toString() + ' (积分)',
+                        username: username || user?.username,
+                        email: email || user?.email,
+                        tradeNo: 'POINTS_REDEMPTION'
+                    });
+                    console.log('[Checkout] Points payment notification sent successfully');
+                } catch (err) {
+                    console.error('[Notification] Points payment notify failed:', err);
+                }
+
+                // Send email with card keys
+                const orderEmail = resolvedEmail;
+                if (orderEmail) {
+                    await sendOrderEmail({
+                        to: orderEmail,
+                        orderId,
+                        productName: product.name,
+                        cardKeys: joinedKeys
+                    }).catch(err => console.error('[Email] Points payment email failed:', err));
+                }
+
+                if (user?.id) {
+                    await createUserNotification({
+                        userId: user.id,
+                        type: 'order_delivered',
+                        titleKey: 'profile.notifications.orderDeliveredTitle',
+                        contentKey: 'profile.notifications.orderDeliveredBody',
+                        data: {
+                            params: {
+                                orderId,
+                                productName: product.name
+                            },
+                            href: `/order/${orderId}`
+                        }
+                    })
+                }
+
+            } else {
+                await db.insert(orders).values({
+                    orderId,
+                    productId: product.id,
+                    productName: product.name,
+                    amount: finalAmount.toString(),
+                    email: resolvedEmail,
+                    userId: user?.id || null,
+                    username: username || user?.username || null,
+                    status: 'pending',
+                    pointsUsed: pointsToUse,
+                    currentPaymentId: orderId, // Store current payment ID
+                    quantity: qty,
+                    createdAt: new Date()
+                });
+                orderInserted = true
+            }
+        } catch (error) {
+            if (pointsDeducted && !orderInserted && user?.id) {
+                try {
+                    await db.update(loginUsers)
+                        .set({ points: sql`${loginUsers.points} + ${pointsToUse}` })
+                        .where(eq(loginUsers.userId, user.id))
+                } catch {
+                    // Best effort rollback
+                }
+            }
+            throw error;
+        }
+    }
+
+    try {
+        await reserveAndCreate();
+        try {
+            await recalcProductAggregates(productId)
+        } catch {
+            // best effort
+        }
+        try {
+            revalidateTag('home:products')
+        } catch {
+            // best effort
+        }
+    } catch (error: any) {
+        if (error?.message === 'stock_locked') {
+            return { success: false, error: 'buy.stockLocked' };
+        }
+        if (error?.message === 'insufficient_points') {
+            return { success: false, error: 'Points mismatch, please try again.' };
+        }
+        throw error;
+    }
+
+    if (isZeroPrice) {
+        return {
+            success: true,
+            url: `${process.env.NEXT_PUBLIC_APP_URL || ''}/order/${orderId}`,
+            isZeroPrice: true
+        }
+    }
+
+    const cookieStore = await cookies()
+    cookieStore.set('ldc_pending_order', orderId, { secure: true, path: '/', sameSite: 'lax' })
+
+    const baseUrl = process.env.NEXT_PUBLIC_APP_URL || (process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : 'http://localhost:3000');
+    const payParams: Record<string, any> = {
+        pid: process.env.MERCHANT_ID!,
+        type: 'epay',
+        out_trade_no: orderId,
+        notify_url: `${baseUrl}/api/notify`,
+        return_url: `${baseUrl}/callback/${orderId}`,
+        name: product.name,
+        money: Number(finalAmount).toFixed(2),
+        sign_type: 'MD5'
+    }
+
+    payParams.sign = generateSign(payParams, process.env.MERCHANT_KEY!)
+
+    return {
+        success: true,
+        url: process.env.PAY_URL || 'https://credit.linux.do/epay/pay/submit.php',
+        params: payParams
+    }
+}
+
+export async function getRetryPaymentParams(orderId: string) {
+    const session = await auth()
+    const user = session?.user
+
+    if (!user?.id) return { success: false, error: 'common.error' }
+
+    const order = await db.query.orders.findFirst({
+        where: and(eq(orders.orderId, orderId), eq(orders.userId, user.id))
+    })
+
+    if (!order) return { success: false, error: 'buy.productNotFound' }
+    if (order.status !== 'pending') return { success: false, error: 'order.status.paid' }
+
+    const baseUrl = process.env.NEXT_PUBLIC_APP_URL || (process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : 'http://localhost:3000');
+
+    const uniqueTradeNo = `${order.orderId}_retry${Date.now()}`;
+
+    await db.update(orders)
+        .set({ currentPaymentId: uniqueTradeNo })
+        .where(eq(orders.orderId, orderId))
+
+    const payParams: Record<string, any> = {
+        pid: process.env.MERCHANT_ID!,
+        type: 'epay',
+        out_trade_no: uniqueTradeNo,
+        notify_url: `${baseUrl}/api/notify`,
+        return_url: `${baseUrl}/callback/${order.orderId}`,
+        name: order.productName,
+        money: Number(order.amount).toFixed(2),
+        sign_type: 'MD5'
+    }
+
+    payParams.sign = generateSign(payParams, process.env.MERCHANT_KEY!)
+
+    return {
+        success: true,
+        url: process.env.PAY_URL || 'https://credit.linux.do/epay/pay/submit.php',
+        params: payParams
+    }
+}
